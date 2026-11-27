@@ -13,7 +13,7 @@
 | 主机                          | 通用计算型 \| 2vCPUs \| 4GiB \| x1.2u.4g                                                                                                                                                                                         |
 | CPU                           | General Purpose Processor；2 vCPU                                                                                                                                                                                                |
 | 内存与 swap                   | 3729；无                                                                                                                                                                                                                         |
-| 操作系统、内核、systemd       | Debian GNU/Linux 13 (trixie)；6.12.113+deb13-amd64；systemd 257 (257.13-1~deb13u1)                                                                                                                                               |
+| 操作系统、内核、systemd       | Debian GNU/Linux 13 (trixie)；6.12.118+deb13-amd64；systemd 257 (257.13-1~deb13u1)                                                                                                                                               |
 | cgroup                        | cgroup2fs；cpuset cpu io memory hugetlb pids rdma misc                                                                                                                                                                           |
 | Go、Prometheus、node_exporter | go version go1.27.2 linux/amd64；prometheus, version 3.13.4 (branch: HEAD, revision: 007a9e9ba628f815ce83e1ba9f29b97981996c3c)；node_exporter, version 1.12.1 (branch: HEAD, revision: 6044da783597cc3b57aef7580ddcdcff58a4ee99) |
 | 分核                          | 实例：1；loadgen、lbd、scaler、Prometheus、node_exporter：0                                                                                                                                                                      |
@@ -22,48 +22,126 @@
 
 ### 2.1 A1 配额算术
 
-预测（测量之前写）：配额 0.5 核、周期 100 ms 时，1 个和 2 个线程跑满，每个线程每个周期运行多久、被停多久？本机上 enrolld 的 GOMAXPROCS 会是几，为什么？<填写>
+预测（测量之前写）：配额 0.5 核、周期 100 ms 时，1 个和 2 个线程跑满，每个线程每个周期运行多久、被停多久？本机上 enrolld 的 GOMAXPROCS 会是几，为什么？
+
+1 个线程跑满，每个线程每个周期运行 50 ms，被停 50 ms；2 个线程跑满，每个线程每个周期运行 25 ms，被停 75 ms。CPU 核数为 2，affinity 默认是 2，CPU quota 为 50%，向上取到 2，因此 `GOMAXPROCS` 为 2。
 
 两次 `-burn` 的输出：
 
 ```text
-<粘贴>
+cgroup：/sys/fs/cgroup/system.slice/run-p2401-i2701.scope
+cpu.max：配额 0.50 核，周期 100ms（每个周期最多 50 ms CPU 时间）
+GOMAXPROCS=2，忙线程 1 个，计数 10.0 秒
+实际用核 0.50；周期 100 个，被节流 100 个（100%）；被停共 5.19 秒（按 CPU 累计）
+每个线程每个周期被停：实测 51.9 ms，算术 50.0 ms
+cgroup：/sys/fs/cgroup/system.slice/run-p2406-i2706.scope
+cpu.max：配额 0.50 核，周期 100ms（每个周期最多 50 ms CPU 时间）
+GOMAXPROCS=2，忙线程 2 个，计数 10.0 秒
+实际用核 0.50；周期 100 个，被节流 100 个（100%）；被停共 14.99 秒（按 CPU 累计）
+每个线程每个周期被停：实测 74.9 ms，算术 75.0 ms
 ```
 
-| 线程数 | 周期数 | 被节流的周期 | 实际用核 | 每线程每周期被停（实测） | 算术   |
-| ------ | ------ | ------------ | -------- | ------------------------ | ------ |
-| 1      | <填写> | <填写>       | <填写>   | <填写>                   | <填写> |
-| 2      | <填写> | <填写>       | <填写>   | <填写>                   | <填写> |
+| 线程数 | 周期数 | 被节流的周期 | 实际用核 | 每线程每周期被停（实测） | 算术    |
+| ------ | ------ | ------------ | -------- | ------------------------ | ------- |
+| 1      | 100    | 100          | 0.50     | 51.9 ms                  | 50.0 ms |
+| 2      | 100    | 100          | 0.50     | 74.9 ms                  | 75.0 ms |
 
 ### 2.2 A2 节流与 p99
 
 本组写的节流比例查询（与 `deploy/queries-red.txt` 一致）：
 
 ```text
-throttle_ratio      <填写>
+throttle_ratio      sum(rate(cgroup_cpu_throttled_periods_total{job="enrolld"}[${window}])) / sum(rate(cgroup_cpu_periods_total{job="enrolld"}[${window}]))
 ```
 
-配额 100% 时测得的每请求 CPU：<填写> ms（`runs/<名字>/red.csv` 的 `cpu_ms_per_req`）；据此选定的到达率：<填写> 请求/秒，平均约 <填写> 核。
+配额 100% 时测得的每请求 CPU：4.1657 ms（`runs/<名字>/red.csv` 的 `cpu_ms_per_req`）；据此选定的到达率：96 请求/秒，平均约 0.4 核。
 
-预测（配额改为 50% 之前写）：平均用量低于配额，p99 会不会变？节流比例大约多少？<填写>
+预测（配额改为 50% 之前写）：平均用量低于配额，p99 会不会变？节流比例大约多少？
+
+会变。节流比例小于 50%。
 
 各次实验的数据（`scripts/table.sh runs/<名字> ok_rps p50_ms p99_ms server_p99_ms gomaxprocs cg_limit_cores cg_cpu_cores throttle_ratio throttled_s_per_s`，每次一张表）：
 
-<粘贴表格：100%、50%、改法一、改法二>
+| step | target_rps | ok_rps | p50_ms | p99_ms | server_p99_ms | gomaxprocs | cg_limit_cores | cg_cpu_cores | throttle_ratio | throttled_s_per_s |
+| ---- | ---------- | ------ | ------ | ------ | ------------- | ---------- | -------------- | ------------ | -------------- | ----------------- |
+| 1    | 30         | 28.8   | 6.85   | 8.71   | 9.95          | 2          | 1              | 0.124433     | 0              | 0                 |
+| 2    | 60         | 63.5   | 6.83   | 10.99  | 9.96669       | 2          | 1              | 0.265701     | 0              | 0                 |
+| all  | -          | 46.1   | 6.84   | 10.56  | -             | -          | -              | -            | -              | -                 |
+
+| step | target_rps | ok_rps | p50_ms | p99_ms | server_p99_ms | gomaxprocs | cg_limit_cores | cg_cpu_cores | throttle_ratio | throttled_s_per_s |
+| ---- | ---------- | ------ | ------ | ------ | ------------- | ---------- | -------------- | ------------ | -------------- | ----------------- |
+| 1    | 96         | 99.2   | 6.87   | 10.79  | 9.95351       | 2          | 1              | 0.413732     | 0              | 0                 |
+| 2    | 96         | 92.7   | 6.87   | 10.64  | 9.95776       | 2          | 1              | 0.374609     | 0              | 0                 |
+| all  | -          | 95.9   | 6.87   | 10.69  | -             | -          | -              | -            | -              | -                 |
+
+| step | target_rps | ok_rps | p50_ms | p99_ms | server_p99_ms | gomaxprocs | cg_limit_cores | cg_cpu_cores | throttle_ratio | throttled_s_per_s |
+| ---- | ---------- | ------ | ------ | ------ | ------------- | ---------- | -------------- | ------------ | -------------- | ----------------- |
+| 1    | 96         | 99.2   | 6.94   | 40.66  | 38.92         | 2          | 0.5            | 0.41092      | 0.35           | 0.0815877         |
+| 2    | 96         | 92.7   | 6.92   | 40.90  | 31.0471       | 2          | 0.5            | 0.373264     | 0.194245       | 0.0410751         |
+| all  | -          | 95.9   | 6.93   | 40.66  | -             | -          | -              | -            | -              | -                 |
+
+| step | target_rps | ok_rps | p50_ms | p99_ms | server_p99_ms | gomaxprocs | cg_limit_cores | cg_cpu_cores | throttle_ratio | throttled_s_per_s |
+| ---- | ---------- | ------ | ------ | ------ | ------------- | ---------- | -------------- | ------------ | -------------- | ----------------- |
+| 1    | 96         | 99.2   | 6.89   | 11.32  | 9.95705       | 2          | 0.7            | 0.413497     | 0.0142857      | 0.002021          |
+| 2    | 96         | 92.7   | 6.89   | 10.70  | 9.9617        | 2          | 0.7            | 0.374352     | 0.0142857      | 0.000325857       |
+| all  | -          | 95.9   | 6.89   | 11.08  | -             | -          | -              | -            | -              | -                 |
+
+| step | target_rps | ok_rps | p50_ms | p99_ms | server_p99_ms | gomaxprocs | cg_limit_cores | cg_cpu_cores | throttle_ratio | throttled_s_per_s |
+| ---- | ---------- | ------ | ------ | ------ | ------------- | ---------- | -------------- | ------------ | -------------- | ----------------- |
+| 1    | 96         | 99.2   | 8.39   | 39.25  | 34.7682       | 1          | 0.5            | 0.406664     | 0.264286       | 0.0344299         |
+| 2    | 96         | 92.7   | 8.35   | 35.03  | 20.425        | 1          | 0.5            | 0.3696       | 0.15           | 0.0241715         |
+| all  | -          | 95.9   | 8.37   | 37.55  | -             | -          | -              | -            | -              | -                 |
 
 ### 2.3 A3 OOM
 
-预测（测量之前写）：`/api/report?mb=8&ms=500` 在到达率 10、20、30 时平均和最多各有几个在途请求？RSS 大约多少？在 `MemoryMax=200M` 下会在哪一个阶段被杀？<填写>
+预测（测量之前写）：`/api/report?mb=8&ms=500` 在到达率 10、20、30 时平均和最多各有几个在途请求？RSS 大约多少？在 `MemoryMax=200M` 下会在哪一个阶段被杀？
 
-<粘贴三次实验的表格（`scripts/table.sh runs/<名字> ok_rps error_rate p99_ms inflight_avg report_inflight_max rss_max_mb heap_max_mb mem_current_max_mb mem_limit_mb`）>
+平均有 5、10、15 个在途请求；RSS 大约为 40 MB、80 MB、120 MB。30 RPS 时堆增长到约 240 MB 才触发 GC，这个阶段会被杀。
+
+| step | target_rps | ok_rps | error_rate | p99_ms | inflight_avg | report_inflight_max | rss_max_mb | heap_max_mb | mem_current_max_mb | mem_limit_mb |
+| ---- | ---------- | ------ | ---------- | ------ | ------------ | ------------------- | ---------- | ----------- | ------------------ | ------------ |
+| 1    | 10         | 9.1    | 0.0000     | 504.48 | 4.26667      | 7                   | 157.664    | 105.363     | 155.617            | 200          |
+| 2    | 20         | 1.8    | 0.9091     | 504.53 | -            | -                   | -          | -           | -                  | -            |
+| all  | -          | 5.5    | 0.6228     | 504.51 | -            | -                   | -          | -           | -                  | -            |
+
+| step | target_rps | ok_rps | error_rate | p99_ms | inflight_avg | report_inflight_max | rss_max_mb | heap_max_mb | mem_current_max_mb | mem_limit_mb |
+| ---- | ---------- | ------ | ---------- | ------ | ------------ | ------------------- | ---------- | ----------- | ------------------ | ------------ |
+| 1    | 10         | 9.1    | 0.0000     | 504.01 | 4.33333      | 7                   | 140.344    | 121.373     | 141.02             | 264          |
+| 2    | 20         | 6.1    | 0.6919     | 503.92 | 13.5         | 16                  | 223.828    | 153.501     | 223.004            | 264          |
+| all  | -          | 7.6    | 0.4740     | 503.96 | -            | -                   | -          | -           | -                  | -            |
+
+| step | target_rps | ok_rps | error_rate | p99_ms | inflight_avg | report_inflight_max | rss_max_mb | heap_max_mb | mem_current_max_mb | mem_limit_mb |
+| ---- | ---------- | ------ | ---------- | ------ | ------------ | ------------------- | ---------- | ----------- | ------------------ | ------------ |
+| 1    | 10         | 9.1    | 0.0000     | 504.03 | 4            | 9                   | 155.012    | 113.365     | 150.711            | 200          |
+| 2    | 20         | 17.1   | 0.1338     | 503.87 | 7.93333      | 12                  | 202.219    | 169.414     | 197.043            | 200          |
+| 3    | 30         | 21.1   | 0.3242     | 504.04 | 10.5333      | 12                  | 202.559    | 177.443     | 197.348            | 200          |
+| all  | -          | 15.8   | 0.2123     | 503.96 | -            | -                   | -          | -           | -                  | -            |
 
 被杀的证据（`systemctl show -p ActiveState,Result,ExecMainStatus lab3-a` 和 `journalctl -u lab3-a` 的相关行，`dmesg` 或 `/var/log/kern.log` 中的 oom-kill 行）：
 
 ```text
-<粘贴>
+Result=oom-kill
+ExecMainStatus=9
+ActiveState=failed
+Nov 28 00:37:27 ecs-119a enrolld[5360]: 2026/11/28 00:37:27 enrolld v1 监听 127.0.0.1:8081；GOMAXPROCS=2；cgroup /sys/fs/cgroup/system.slice/lab3-a.service；预热 0s；读：work=200000、pool=32、db-ms=2；写：sync=each
+Nov 28 00:38:05 ecs-119a systemd[1]: lab3-a.service: A process of this unit has been killed by the OOM killer.
+Nov 28 00:38:05 ecs-119a systemd[1]: lab3-a.service: Main process exited, code=killed, status=9/KILL
+Nov 28 00:38:05 ecs-119a systemd[1]: lab3-a.service: Failed with result 'oom-kill'.
+Nov 28 00:38:05 ecs-119a systemd[1]: lab3-a.service: Consumed 438ms CPU time, 200M memory peak.
+[ 5053.347334] enrolld invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0
+[ 5053.374308] oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/system.slice/lab3-a.service,task_memcg=/system.slice/lab3-a.service,task=enrolld,pid=5360,uid=0Result=oom-kill
+ExecMainStatus=9
+ActiveState=failed
+Nov 28 00:37:27 ecs-119a enrolld[5360]: 2026/11/28 00:37:27 enrolld v1 监听 127.0.0.1:8081；GOMAXPROCS=2；cgroup /sys/fs/cgroup/system.slice/lab3-a.service；预热 0s；读：work=200000、pool=32、db-ms=2；写：sync=each
+Nov 28 00:38:05 ecs-119a systemd[1]: lab3-a.service: A process of this unit has been killed by the OOM killer.
+Nov 28 00:38:05 ecs-119a systemd[1]: lab3-a.service: Main process exited, code=killed, status=9/KILL
+Nov 28 00:38:05 ecs-119a systemd[1]: lab3-a.service: Failed with result 'oom-kill'.
+Nov 28 00:38:05 ecs-119a systemd[1]: lab3-a.service: Consumed 438ms CPU time, 200M memory peak.
+[ 5053.347334] enrolld invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0
+[ 5053.374308] oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/system.slice/lab3-a.service,task_memcg=/system.slice/lab3-a.service,task=enrolld,pid=5360,uid=0
 ```
 
-两种改法：按最坏情况定的 limit 是 <填写>（算式：<填写>）；限制并发时 `-report-max` 取 <填写>（依据：<填写>）。
+两种改法：按最坏情况定的 limit 是 264（算式：$15 \times 8 \times 2 \times 1.1$）；限制并发时 `-report-max` 取 12（依据：$200 / 8 / 2$）。
 
 ## 3. 任务 B：伸缩控制环
 
